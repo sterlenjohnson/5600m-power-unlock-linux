@@ -1,6 +1,9 @@
-# Radeon Pro 5600M power-cap unlock (Linux, MacBookPro16,4)
+# Radeon Pro 5600M power-cap unlock (Linux, MacBookPro16,4) — kernel 7.3+
 
-Restores watt-level power-cap control on the 5600M under kernel 7.3.4, where it was
+Restores watt-level power-cap control on the 5600M starting with kernel 7.3
+(verified on 7.3.4; each new kernel series needs revalidation - the amdgpu
+patch is version-locked to its PPT-layout/config, see `build-amdgpu-patched.sh`),
+where it was
 lost twice over: the SMC driver stopped binding, and amdgpu collapsed the reported
 cap range to 50-50 W. Full investigation: `engine/campaign-2026-12-05-qwen4/IMPROVEMENTS.md`
 sections 21-23. This directory is the portable kit; the working copies live in
