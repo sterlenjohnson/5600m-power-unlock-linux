@@ -1,0 +1,20 @@
+diff --git a/drivers/gpu/drm/amd/pm/swsmu/smu11/navi10_ppt.c b/drivers/gpu/drm/amd/pm/swsmu/smu11/navi10_ppt.c
+index f8ca5eb9a..03a1be547 100644
+--- a/drivers/gpu/drm/amd/pm/swsmu/smu11/navi10_ppt.c
++++ b/drivers/gpu/drm/amd/pm/swsmu/smu11/navi10_ppt.c
+@@ -2174,6 +2174,15 @@ static int navi10_init_ppt_limits(struct smu_context *smu)
+ 			SMU_11_0_ODSETTING_POWERPERCENTAGE]);
+ 		od_percent_lower = le32_to_cpu(powerplay_table->overdrive_table.min[
+ 			SMU_11_0_ODSETTING_POWERPERCENTAGE]);
++	} else {
++		/*
++		 * LOCAL PATCH (5600M Apple vbios): no OD power table, so both
++		 * percents stay 0 and min collapses to the default limit (50W),
++		 * making any lower PPT limit impossible to set. Pre-refactor
++		 * kernels exposed a 20W floor (40% of the 50W default); restore
++		 * that floor when the vbios defines no OD power percentages.
++		 */
++		od_percent_lower = 60;
+ 	}
+ 
+ 	for (i = SMU_POWER_SOURCE_AC; i < SMU_POWER_SOURCE_COUNT; i++) {
