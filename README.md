@@ -1,54 +1,44 @@
 # Radeon Pro 5600M power-cap unlock (Linux, MacBookPro16,4)
 
-Restores watt-level power-cap control on the 5600M (verified on kernel 7.3.4;
-each new kernel series may need a new script - the amdgpu patch is
-version-locked to its PPT-layout/config, see `build-amdgpu-patched.sh`),
-where it was
-lost twice over: the SMC driver stopped binding, and amdgpu collapsed the reported
-cap range to 50-50 W. Full investigation: `engine/campaign-2026-12-05-qwen4/IMPROVEMENTS.md`
-sections 21-23. This directory is the portable kit; the working copies live in
-`~/t2-zone-fix/` on the bench box.
+Restores the 20–50 W power-cap range on kernel 7.3.4 (each new kernel series
+may need a new script). Two fixes: `t2smc` binds the SMC again, and a patched
+amdgpu restores the range the driver collapsed to 50–50 W.
 
-## What was broken
+## Install
 
-1. **SMC binding race.** Upstream `macsmc-*` drivers (7.2.15+ `.t2` kernels) claim
-   APP0001:00 at boot, orphaning the DKMS `t2smc` (same ACPI match). No `t2smc`
-   hwmon, no `smc_plimit_raw`, `t2-zonepower` daemon dead, SMC dGPU step parked at
-   its 50 W maximum.
-2. **Cap range collapse.** Upstream amdgpu change `25f4a46b0c` ("derive stable PPT
-   limits from PPTable") derives `power1_cap_min` from the vbios OD power
-   percentage; this vbios has no OD power table, so min=max=50 W by construction
-   and writes below 50 W are rejected (`Invalid argument`).
+```bash
+sudo ./install.sh            # daemon side: macsmc blacklist, t2smc autoload, patched daemon
+./build-amdgpu-patched.sh    # builds ~/amdgpu-patched.ko.xz for the running kernel
+sudo cp ~/amdgpu-patched.ko.xz /lib/modules/$(uname -r)/kernel/drivers/gpu/drm/amd/amdgpu/amdgpu.ko.xz
+sudo depmod -a $(uname -r)
+sudo reboot
+```
 
-## Components
+## Verify
 
-- `99-blacklist-macsmc-upstream.conf` + `modules-load-t2smc.conf` - let DKMS
-  `t2smc` bind APP0001:00 again (the October 2026 configuration).
-- `t2-zone-power.patched` - daemon: accepts `macsmc_hwmon` as well as `t2smc`,
-  and re-asserts the fixed cap every 10 s until it sticks (boot race fix).
-- `10-boot-order.conf` - systemd drop-in clearing the boot
-  `ConditionPathExists` skip.
-- `amdgpu-navi10-ppt-min.patch` - one hunk in `navi10_init_ppt_limits`: when the
-  vbios defines no OD power percentages, fall back to a 60% lower bound
-  (20 W floor on this 50 W SKU), restoring the pre-refactor range. Rebuild recipe
-  in IMPROVEMENTS section 22 (gregkh v7.3.4 + stock config verbatim incl.
-  `DEBUG_INFO_BTF_MODULES` and `SCHED_CLASS_EXT`, exact vermagic, CRC32 xz).
-- `polystrata-gfx1011.patch` - the two PolyStrata source patches that make its
-  HIP engine run on gfx1011 (int8 arch gate + rocBLAS-free projection path);
-  see section 23. Unrelated to the cap itself, kept with the kit.
-- `install.sh` - installs the daemon-side pieces (not the amdgpu module).
+```bash
+cat /sys/class/drm/card*/device/hwmon/hwmon*/power1_cap_min   # 20000000
+cat /sys/class/drm/card*/device/hwmon/hwmon*/power1_cap       # 40000000 (daemon held)
+lact cli -g 0 power-limit get                                # 40W (20W to 50W)
+```
 
-## Result
+## LACT
 
-`power1_cap_min/max/current` = 20/50/40 W, LACT reports the full range, daemon
-holds fixed 40 W (mode from the existing `10-mode.conf` drop-in). At 40 W:
-decode unchanged vs 50 W, zero thermal governor pauses, 32k prefill faster
-wall-clock. Rollback for the module: stock backup + depmod + reboot (section 22).
+LACT reads the same sysfs range and writes `power1_cap` directly — after the
+unlock its slider works over the full 20–50 W. But run **one writer only**:
+in fixed mode the daemon re-asserts its cap every 10 s and overwrites LACT
+within seconds (LACT likewise reverts unconfirmed changes). Default here:
+daemon owns the cap (`--dgpu-cap-w 40` in `10-mode.conf`) — leave LACT's
+power limit alone. For pure LACT control instead: `sudo systemctl disable
+--now t2-zonepower` and set the cap in LACT.
+
+## Rollback
+
+Restore the stock module backup, remove the installed drop-ins/blacklist,
+reboot. Details and full investigation: campaign report sections 21–23 in
+the intel-mac-llama repo.
 
 ## Reference snapshots
 
-- `reference/kernel-7.2/` — the original working kit (kernel 7.2.8, Oct 2026):
-  t2smc.ko binary, era configs, reconstructed original daemon.
-- `reference/kernel-7.3.4/` — frozen known-good kit for kernel 7.3.4
-  (verified 2026-12-10). Newer kernel series get their own scripts/snapshots;
-  these stay untouched as fallback references.
+- `reference/kernel-7.2/` — Oct 2026 working kit (7.2.8, range 20–50 W)
+- `reference/kernel-7.3.4/` — Dec 2026 verified kit (this snapshot)
