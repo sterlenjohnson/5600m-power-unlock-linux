@@ -44,3 +44,9 @@ sections 21-23. This directory is the portable kit; the working copies live in
 holds fixed 40 W (mode from the existing `10-mode.conf` drop-in). At 40 W:
 decode unchanged vs 50 W, zero thermal governor pauses, 32k prefill faster
 wall-clock. Rollback for the module: stock backup + depmod + reboot (section 22).
+
+## Reference snapshots
+
+- `reference/kernel-7.3.4/` — frozen known-good kit for kernel 7.3.4
+  (verified 2026-12-10). Newer kernel series get their own scripts/snapshots;
+  this one stays untouched as the fallback reference.
