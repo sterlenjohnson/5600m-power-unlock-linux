@@ -1,0 +1,438 @@
+#!/usr/bin/env python3
+"""t2-zone-power, ported from KAIT2EN's apps/t2-zone-power (GPL-3.0-or-later).
+
+Reads the SMC power-limit steps from t2smc's smc_plimit_raw and applies them the
+way macOS does: CPU scaling_max_freq, intel_powerclamp, i915 gt_max_freq_mhz and
+the amdgpu power1_cap. Restores every limit on exit.
+
+    sudo ./t2-zone-power.py --debug            run in the foreground
+    sudo ./t2-zone-power.py --once             print the current steps and exit
+    sudo ./t2-zone-power.py --debug --log /tmp/zone.csv
+"""
+import argparse
+import errno
+import glob
+import os
+import signal
+import sys
+import time
+
+TICK = 0.25
+REDISCOVER = 10.0
+DGPU_STEPS = 16
+CPU_RATIO_KHZ = 100_000
+IGPU_RATIO_MHZ = 50
+
+# CPUFloor of the X86PlatformPlugin board plists (macOS 15.4.1)
+CPU_FLOOR_MHZ = [
+    ("MacBookAir8,", 800), ("MacBookAir9,", 800),
+    ("MacBookPro15,", 1000), ("MacBookPro16,", 1000),
+    ("iMacPro1,", 1200), ("MacPro7,", 1200), ("iMac20,", 1300),
+]
+
+
+def read(path, t=str):
+    with open(path) as f:
+        return t(f.read().strip())
+
+
+def write(path, value):
+    with open(path, "w") as f:
+        f.write(str(value))
+
+
+def glob_paths(pattern):
+    return sorted(glob.glob(pattern))
+
+
+def find_t2smc():
+    for d in glob_paths("/sys/class/hwmon/hwmon*"):
+        try:
+            if read(os.path.join(d, "name")) == "t2smc":
+                return d
+        except OSError:
+            pass
+    return None
+
+
+def step_of(byte):
+    return byte & 0x7F, bool(byte & 0x80)
+
+
+def read_plimits(t2smc):
+    raw = read(os.path.join(t2smc, "smc_plimit_raw"))
+    word_s, gpu_s = raw.split()
+    word = int(word_s, 16)
+    gpu = int(gpu_s, 16)
+    b = word.to_bytes(4, "little")
+    return {
+        "cpu": step_of(b[0]),
+        "igpu": step_of(b[1]),
+        "memory": step_of(b[2]),
+        "idle": step_of(b[3]),
+        "dgpu": step_of(gpu),
+    }
+
+
+class CpuCap:
+    def __init__(self, min_khz=None):
+        self.policies = glob_paths("/sys/devices/system/cpu/cpufreq/policy*")
+        first = self.policies[0]
+        self.min = read(os.path.join(first, "cpuinfo_min_freq"), int)
+        if min_khz is not None:
+            self.min = max(self.min, min_khz * 1000)
+        self.max = read(os.path.join(first, "cpuinfo_max_freq"), int)
+        self.applied = None
+
+    def target(self, step):
+        return max(self.max - step * CPU_RATIO_KHZ, self.min)
+
+    def apply(self, khz):
+        for policy in self.policies:
+            path = os.path.join(policy, "scaling_max_freq")
+            try:
+                if read(path, int) != khz:
+                    write(path, khz)
+            except OSError as e:
+                if e.errno == errno.EBUSY:      # policy rebuilt on resume
+                    continue
+                raise
+
+    def restore(self):
+        self.apply(self.max)
+
+
+def cpu_floor():
+    try:
+        product = read("/sys/class/dmi/id/product_name")
+    except OSError:
+        return None
+    floor = next((f for p, f in CPU_FLOOR_MHZ if product.startswith(p)), None)
+    if floor is None:
+        return None
+    policy = "/sys/devices/system/cpu/cpufreq/policy0"
+    try:
+        mn = read(os.path.join(policy, "cpuinfo_min_freq"), int) // 1000
+        mx = read(os.path.join(policy, "cpuinfo_max_freq"), int) // 1000
+        base = read(os.path.join(policy, "base_frequency"), int) // 1000
+    except OSError:
+        return None
+    states = (mx - mn) // 100 + 1
+    turbo = (mx - base) // 100
+    non_turbo = states - turbo
+    if floor < mn or non_turbo == 0:
+        return None
+    delta = (floor - mn) // 100
+    if non_turbo == 1:
+        return ((turbo - delta) & 0xFF, 1)
+    if non_turbo > delta:
+        return (turbo, non_turbo - delta)
+    return ((non_turbo + turbo - delta - 1) & 0xFF, 1)
+
+
+class ForcedIdle:
+    def __init__(self, dev):
+        self.cur = os.path.join(dev, "cur_state")
+        self.max_state = read(os.path.join(dev, "max_state"), int)
+        self.applied = None
+
+    @classmethod
+    def discover(cls):
+        for dev in glob_paths("/sys/class/thermal/cooling_device*"):
+            try:
+                if read(os.path.join(dev, "type")) == "intel_powerclamp":
+                    return cls(dev)
+            except OSError:
+                pass
+        return None
+
+    def target(self, step):
+        if step == 0:
+            return 0
+        run = max(100 - step, 30)
+        return min(100 - run, self.max_state)
+
+    def apply(self, percent):
+        if read(self.cur, int) != percent:
+            write(self.cur, percent)
+
+    def restore(self):
+        self.apply(0)
+
+
+class IGpuCap:
+    def __init__(self, card):
+        self.max_freq = os.path.join(card, "gt_max_freq_mhz")
+        self.rp0 = read(os.path.join(card, "gt_RP0_freq_mhz"), int)
+        self.rpn = read(os.path.join(card, "gt_RPn_freq_mhz"), int)
+        self.applied = None
+
+    @classmethod
+    def discover(cls):
+        for rp0 in glob_paths("/sys/class/drm/card*/gt_RP0_freq_mhz"):
+            return cls(os.path.dirname(rp0))
+        return None
+
+    def steps(self):
+        return (self.rp0 - self.rpn) // IGPU_RATIO_MHZ + 1
+
+    def target(self, step):
+        index = min(step, self.steps() - 1)
+        return max(self.rp0 - index * IGPU_RATIO_MHZ, self.rpn)
+
+    def apply(self, mhz):
+        if read(self.max_freq, int) != mhz:
+            write(self.max_freq, mhz)
+
+    def restore(self):
+        self.apply(self.rp0)
+
+
+def floor_ratio(device):
+    try:
+        dev = read(os.path.join(device, "device"))
+    except OSError:
+        return None
+    try:
+        did = int(dev, 16)
+    except ValueError:
+        return None
+    if 0x7310 <= did <= 0x73FF:   # Navi 1x
+        return 0.4
+    if 0x67C0 <= did <= 0x67FF or 0x6980 <= did <= 0x699F:  # Polaris
+        return 0.0
+    return None
+
+
+class DGpuCap:
+    def __init__(self, hwmon, device, ratio, floor_override=None):
+        self.hwmon = hwmon
+        self.device = device
+        self.tdp = read(os.path.join(hwmon, "power1_cap_default"), int) // 1_000_000
+        if floor_override is not None:
+            self.floor = floor_override
+        else:
+            self.floor = int(-(-self.tdp * ratio // 1))  # ceil
+        self.applied = None
+
+    @classmethod
+    def discover(cls, floor_override=None):
+        for hwmon in glob_paths("/sys/class/drm/card*/device/hwmon/hwmon*"):
+            try:
+                if read(os.path.join(hwmon, "name")) != "amdgpu":
+                    continue
+            except OSError:
+                continue
+            device = os.path.join(hwmon, "device")
+            ratio = floor_ratio(device)
+            if ratio is None:
+                continue
+            try:
+                return cls(hwmon, device, ratio, floor_override)
+            except OSError:          # runtime suspended
+                continue
+        return None
+
+    def target(self, step):
+        index = min(step, DGPU_STEPS - 1)
+        span = self.tdp - self.floor
+        return self.floor + int(span * (DGPU_STEPS - 1 - index) / (DGPU_STEPS - 1))
+
+    def active(self):
+        try:
+            return read(os.path.join(self.device, "power/runtime_status")) == "active"
+        except OSError:
+            return False
+
+    def apply(self, watts):
+        if not self.active():
+            self.applied = None
+            return
+        if self.applied == watts:
+            return
+        lo = read(os.path.join(self.hwmon, "power1_cap_min"), int)
+        hi = read(os.path.join(self.hwmon, "power1_cap_max"), int)
+        uw = min(max(watts * 1_000_000, lo), hi)
+        path = os.path.join(self.hwmon, "power1_cap")
+        if read(path, int) != uw:
+            write(path, uw)
+        self.applied = watts
+
+    def restore(self):
+        self.apply(self.tdp)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--debug", action="store_true", help="log every step change")
+    ap.add_argument("--once", action="store_true", help="print the current steps and exit")
+    ap.add_argument("--no-idle", action="store_true", help="do not apply intel_powerclamp")
+    ap.add_argument("--no-cpu", action="store_true", help="do not apply CPU scaling_max_freq steps")
+    ap.add_argument("--cpu-cap-mhz", type=int, help="fixed CPU max frequency ceiling (MHz), SMC steps ignored")
+    ap.add_argument("--no-dgpu", action="store_true", help="do not touch the dGPU cap")
+    ap.add_argument("--dgpu-cap-w", type=int, help="fixed dGPU power cap (W), applied once, SMC steps ignored")
+    ap.add_argument("--dgpu-floor-w", type=int, help="override the dGPU power cap floor (W)")
+    ap.add_argument("--cpu-floor-mhz", type=int, help="refuse to take the CPU below this (kHz cap floor)")
+    ap.add_argument("--log", help="append CSV samples to this file")
+    args = ap.parse_args()
+
+    t2smc = find_t2smc()
+    if not t2smc:
+        sys.exit("no t2smc hwmon device (is the module loaded?)")
+
+    floor = cpu_floor()
+    if floor and not args.once:
+        write(os.path.join(t2smc, "smc_cpu_floor"), "%d %d" % floor)
+
+    version = 0
+    try:
+        version = read(os.path.join(t2smc, "smc_plimit_version"), int)
+    except OSError:
+        pass
+    if version != 3:
+        sys.exit("SMC power limit data version %d is not supported (need 3)" % version)
+
+    if args.cpu_cap_mhz is not None:
+        for policy in glob_paths("/sys/devices/system/cpu/cpufreq/policy*"):
+            try:
+                write(os.path.join(policy, "scaling_max_freq"), args.cpu_cap_mhz * 1000)
+            except OSError as e:
+                print("!! could not set CPU cap: %s" % e)
+        print("fixed CPU cap at %d MHz" % args.cpu_cap_mhz)
+        # don't follow SMC CPU steps
+        cpu = None
+    else:
+        try:
+            cpu = CpuCap(args.cpu_floor_mhz)
+        except (OSError, IndexError):
+            cpu = None
+    idle = None if args.no_idle else ForcedIdle.discover()
+    igpu = IGpuCap.discover()
+    if args.dgpu_cap_w is not None:
+        for hwmon in glob_paths("/sys/class/drm/card*/device/hwmon/hwmon*"):
+            try:
+                if read(os.path.join(hwmon, "name")) != "amdgpu":
+                    continue
+            except OSError:
+                continue
+            try:
+                lo = read(os.path.join(hwmon, "power1_cap_min"), int)
+                hi = read(os.path.join(hwmon, "power1_cap_max"), int)
+                uw = min(max(args.dgpu_cap_w * 1_000_000, lo), hi)
+                write(os.path.join(hwmon, "power1_cap"), uw)
+                print("fixed dGPU cap at %d W" % args.dgpu_cap_w)
+            except OSError as e:
+                print("!! could not set dGPU cap: %s" % e)
+        dgpu = None   # do not follow SMC dGPU steps
+    else:
+        dgpu = None if args.no_dgpu else DGpuCap.discover(args.dgpu_floor_w)
+
+    if igpu and not args.once:
+        write(os.path.join(t2smc, "smc_igpu_steps"), igpu.steps())
+    if not args.once:
+        if dgpu:
+            write(os.path.join(t2smc, "smc_dgpu_steps"), DGPU_STEPS)
+        if args.no_dgpu:
+            dgpu = None
+
+    if args.once:
+        lim = read_plimits(t2smc)
+        fmt = lambda s: "%d%s" % (s[0], "!" if s[1] else "")
+        print("cpu %s igpu %s mem %s idle %s dgpu %s" % tuple(fmt(lim[k]) for k in ("cpu", "igpu", "memory", "idle", "dgpu")))
+        if cpu:
+            print("  would cap cpu at %d kHz" % cpu.target(lim["cpu"][0]))
+        if idle:
+            print("  would clamp idle at %d%%" % idle.target(lim["idle"][0]))
+        if igpu:
+            print("  would cap igpu at %d MHz" % igpu.target(lim["igpu"][0]))
+        if dgpu:
+            print("  would cap dgpu at %d W (range %s..%s W)" % (
+                dgpu.target(lim["dgpu"][0]),
+                read(os.path.join(dgpu.hwmon, "power1_cap_min"), int) // 1_000_000,
+                read(os.path.join(dgpu.hwmon, "power1_cap_max"), int) // 1_000_000))
+        return 0
+
+    log = None
+    if args.log:
+        log = open(args.log, "a")
+        if log.tell() == 0:
+            log.write("t,cpu_step,idle_step,igpu_step,dgpu_step,cpu_max_khz,idle_pct,igpu_mhz,dgpu_w,cpu_mhz\n")
+
+    stop = {"stop": False}
+
+    def on_signal(signum, frame):
+        stop["stop"] = True
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    last = None
+    last_disc = time.time()
+    logged_read_error = False
+    print("zone power active: cpu=%s idle=%s igpu=%s dgpu=%s" % (
+        bool(cpu), bool(idle), bool(igpu), bool(dgpu)), flush=True)
+
+    while not stop["stop"]:
+        if dgpu is None and not args.no_dgpu and args.dgpu_cap_w is None and time.time() - last_disc >= REDISCOVER:
+            dgpu = DGpuCap.discover()
+            if dgpu:
+                write(os.path.join(t2smc, "smc_dgpu_steps"), DGPU_STEPS)
+            last_disc = time.time()
+        try:
+            lim = read_plimits(t2smc)
+        except OSError as e:
+            if not logged_read_error:
+                print("read failed: %s" % e, flush=True)
+                logged_read_error = True
+            last = None
+            time.sleep(TICK)
+            continue
+        logged_read_error = False
+        key = tuple(lim[k][0] for k in ("cpu", "idle", "igpu", "dgpu"))
+        if key != last:
+            if args.debug:
+                print("%.3f plimit cpu %d igpu %d mem %d idle %d dgpu %d" % (
+                    time.time(), lim["cpu"][0], lim["igpu"][0], lim["memory"][0],
+                    lim["idle"][0], lim["dgpu"][0]), flush=True)
+            last = key
+        try:
+            if cpu and not args.no_cpu:
+                cpu.apply(cpu.target(lim["cpu"][0]))
+            if idle:
+                idle.apply(idle.target(lim["idle"][0]))
+            if igpu:
+                igpu.apply(igpu.target(lim["igpu"][0]))
+            if dgpu:
+                dgpu.apply(dgpu.target(lim["dgpu"][0]))
+        except OSError as e:
+            print("apply failed: %s" % e, flush=True)
+        if log:
+            try:
+                mhz = read("/sys/devices/system/cpu/cpu4/cpufreq/scaling_cur_freq", int) // 1000
+            except OSError:
+                mhz = 0
+            log.write("%.3f,%d,%d,%d,%d,%d,%d,%d,%d,%d\n" % (
+                time.time(), lim["cpu"][0], lim["idle"][0], lim["igpu"][0], lim["dgpu"][0],
+                cpu.target(lim["cpu"][0]) if cpu else 0,
+                idle.target(lim["idle"][0]) if idle else 0,
+                igpu.target(lim["igpu"][0]) if igpu else 0,
+                dgpu.target(lim["dgpu"][0]) if dgpu else 0, mhz))
+            log.flush()
+        time.sleep(TICK)
+
+    print("restoring limits", flush=True)
+    if cpu:
+        cpu.restore()
+    if idle:
+        idle.restore()
+    if igpu:
+        igpu.restore()
+    if dgpu:
+        dgpu.restore()
+    if log:
+        log.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

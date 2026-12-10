@@ -47,6 +47,8 @@ wall-clock. Rollback for the module: stock backup + depmod + reboot (section 22)
 
 ## Reference snapshots
 
+- `reference/kernel-7.2/` — the original working kit (kernel 7.2.8, Oct 2026):
+  t2smc.ko binary, era configs, reconstructed original daemon.
 - `reference/kernel-7.3.4/` — frozen known-good kit for kernel 7.3.4
   (verified 2026-12-10). Newer kernel series get their own scripts/snapshots;
-  this one stays untouched as the fallback reference.
+  these stay untouched as fallback references.
